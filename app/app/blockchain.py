@@ -1,4 +1,4 @@
-"""Ligação só-de-leitura aos contratos do kz-eur-bridge na Base Sepolia.
+"""Ligação só-de-leitura ao CorridorVault (v2) na Base Sepolia.
 
 Isola toda a lógica de web3.py, ABIs e conversão de unidades,
 para que app.py só peça "dá-me a cotação" ou "dá-me o estado do cofre"
@@ -9,15 +9,16 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from decimal import Decimal
 from pathlib import Path
 
 import requests
 from dotenv import load_dotenv
 from eth_abi import decode as abi_decode
 from web3 import Web3
-from web3.exceptions import ContractLogicError
+from web3.exceptions import BadFunctionCallOutput, ContractLogicError, Web3RPCError
 
 load_dotenv()
 
@@ -27,22 +28,60 @@ _ABI_DIR = Path(__file__).resolve().parent.parent / "abi"
 # verificados numa testnet, não há nada secreto a proteger aqui. O .env
 # só serve para poderes apontar para outro RPC ou outro deploy sem tocar no código.
 RPC_URL = os.getenv("RPC_URL", "https://sepolia.base.org")
-VAULT_ADDRESS = os.getenv("VAULT_ADDRESS", "0xaF01ae066ce87DB2cca972126E2371972a746C4f")
-ORACLE_ADDRESS = os.getenv("ORACLE_ADDRESS", "0xB8dcA382cd3011551e0fce10e32c1d58d499E570")
+VAULT_ADDRESS = os.getenv("VAULT_ADDRESS", "0x0735121B823E252FFC395093591f06182BF1Ca4c")
 EURC_ADDRESS = os.getenv("EURC_ADDRESS", "0x808456652fdb597867f38412077A9182bf77359F")
 
 BASESCAN_ADDRESS_URL = "https://sepolia.basescan.org/address/"
 
-AOA_CENTS_DECIMALS = 2
 ORACLE_RATE_DECIMALS = 8
 EURC_DECIMALS = 6
+
+# Muito acima de qualquer uso real, e longe de causar overflow no contrato.
+MAX_LOCAL_UNITS = 10**18
+
+
+# ---------- Moedas ----------
+
+
+@dataclass(frozen=True)
+class Currency:
+    code: str
+    name: str
+    symbol: str
+    decimals: int
+    fixed_rate: bool
+
+    @property
+    def label(self) -> str:
+        return f"{self.name} ({self.code})"
+
+    @property
+    def key(self) -> bytes:
+        """O código como bytes32, tal como o contrato o guarda."""
+        return self.code.encode("ascii").ljust(32, b"\0")
+
+    @property
+    def default_markup_pct(self) -> str:
+        """Margem cambial assumida num envio tradicional (0 quando o câmbio é fixo)."""
+        return "0" if self.fixed_rate else "5"
+
+
+CURRENCIES: dict[str, Currency] = {
+    c.code: c
+    for c in (
+        Currency("AOA", "Kwanza", "kz", 2, False),
+        Currency("UAH", "Hryvnia", "₴", 2, False),
+        Currency("CVE", "Escudo cabo-verdiano", "CVE", 2, True),
+        Currency("XOF", "Franco CFA", "CFA", 0, True),
+    )
+}
 
 
 # ---------- Erros próprios ----------
 
 
 class StaleRateError(Exception):
-    """A taxa do oráculo está desatualizada (custom error StaleRate)."""
+    """A taxa do oráculo expirou (custom error StaleRate)."""
 
     def __init__(self, last_update: int, max_age: int):
         self.last_update = last_update
@@ -50,8 +89,16 @@ class StaleRateError(Exception):
         super().__init__("A taxa do oráculo está desatualizada.")
 
 
+class CorridorDisabledError(Exception):
+    """O corredor não existe ou está desligado (custom error CorridorDisabled)."""
+
+
 class RpcConnectionError(Exception):
     """Não foi possível ligar ao nó RPC."""
+
+
+class UnexpectedContractError(Exception):
+    """O contrato não respondeu como um CorridorVault (ex.: VAULT_ADDRESS da v1)."""
 
 
 class InvalidAmountError(Exception):
@@ -61,9 +108,9 @@ class InvalidAmountError(Exception):
 # ---------- Conversão de unidades (puras, sem rede) ----------
 
 
-def cents_to_kz(cents: int) -> Decimal:
-    """Cêntimos de kwanza (2 casas decimais) para kwanzas."""
-    return Decimal(cents) / Decimal(10**AOA_CENTS_DECIMALS)
+def local_to_decimal(units: int, currency: Currency) -> Decimal:
+    """Unidades mínimas da moeda (cêntimos, ou francos inteiros em XOF) para a moeda."""
+    return Decimal(units) / Decimal(10**currency.decimals)
 
 
 def micro_to_eur(micro: int) -> Decimal:
@@ -72,7 +119,7 @@ def micro_to_eur(micro: int) -> Decimal:
 
 
 def raw_rate_to_decimal(raw: int) -> Decimal:
-    """Taxa crua do oráculo (8 casas decimais) para AOA/EUR."""
+    """Taxa crua do oráculo (8 casas decimais) para moeda local por euro."""
     return Decimal(raw) / Decimal(10**ORACLE_RATE_DECIMALS)
 
 
@@ -86,8 +133,8 @@ def _format_pt(value: Decimal, decimals: int = 2, thousands: bool = True) -> str
     return f"{integer_part},{decimal_part}" if decimal_part else integer_part
 
 
-def format_kz(cents: int) -> str:
-    return f"{_format_pt(cents_to_kz(cents))} kz"
+def format_local(units: int, currency: Currency) -> str:
+    return f"{_format_pt(local_to_decimal(units, currency), currency.decimals)} {currency.symbol}"
 
 
 def format_eur(micro: int) -> str:
@@ -95,27 +142,45 @@ def format_eur(micro: int) -> str:
 
 
 def format_rate(raw: int) -> str:
-    """Sem separador de milhares: '1065,50', como aparece numa cotação cambial."""
-    return _format_pt(raw_rate_to_decimal(raw), thousands=False)
+    """Sem separador de milhares e com 2 ou 3 casas: '1065,50', '110,265'."""
+    formatted = _format_pt(raw_rate_to_decimal(raw), decimals=3, thousands=False)
+    return formatted[:-1] if formatted.endswith("0") else formatted
 
 
-def parse_kz_input(text: str) -> int:
-    """Converte o texto escrito pelo utilizador (kwanzas) em cêntimos (int).
+# '50.000' e '1.234.567,89': grupos de 3 algarismos separados por pontos.
+_GROUPED_NUMBER = re.compile(r"([1-9][0-9]{0,2}(?:\.[0-9]{3})+)(?:,([0-9]+))?")
+# '50000', '50,5' e '1234.56'
+_PLAIN_NUMBER = re.compile(r"([0-9]+)(?:[.,]([0-9]+))?")
 
-    Aceita tanto '50000' como o formato português '50.000,50'.
+
+def parse_amount(text: str, currency: Currency) -> int:
+    """Converte o texto escrito pelo utilizador em unidades mínimas da moeda (int).
+
+    Pontos seguidos de grupos de 3 algarismos são milhares: '50.000' é 50 mil.
+    Recusa mais casas decimais do que a moeda tem, em vez de arredondar.
     """
-    cleaned = text.strip().replace(" ", "")
+    cleaned = "".join(text.split())
     if not cleaned:
-        raise InvalidAmountError("Indica um montante em kwanzas.")
-    if "," in cleaned:
-        cleaned = cleaned.replace(".", "").replace(",", ".")
-    try:
-        value = Decimal(cleaned)
-    except InvalidOperation as exc:
-        raise InvalidAmountError("Esse montante não é um número válido.") from exc
-    if value <= 0:
+        raise InvalidAmountError("Indica um montante.")
+    match = _GROUPED_NUMBER.fullmatch(cleaned) or _PLAIN_NUMBER.fullmatch(cleaned)
+    if match is None:
+        raise InvalidAmountError("Esse montante não é um número válido.")
+
+    integer_part = match[1].replace(".", "")
+    decimal_part = match[2] or ""
+    if len(decimal_part) > currency.decimals:
+        if currency.decimals == 0:
+            raise InvalidAmountError(
+                f"O {currency.name} não tem cêntimos: escreve um valor inteiro, sem casas decimais."
+            )
+        raise InvalidAmountError(f"Usa no máximo {currency.decimals} casas decimais.")
+
+    digits = (integer_part + decimal_part.ljust(currency.decimals, "0")).lstrip("0")
+    if not digits:
         raise InvalidAmountError("O montante tem de ser superior a zero.")
-    return int((value * 100).to_integral_value(rounding=ROUND_HALF_UP))
+    if len(digits) > len(str(MAX_LOCAL_UNITS)) or int(digits) > MAX_LOCAL_UNITS:
+        raise InvalidAmountError("Esse montante é demasiado grande.")
+    return int(digits)
 
 
 def humanize_seconds_ago(seconds: int) -> str:
@@ -134,6 +199,23 @@ def humanize_seconds_ago(seconds: int) -> str:
     return f"há {days} dia{'s' if days != 1 else ''}"
 
 
+def max_local_for_liquidity(
+    available_liquidity_micro: int, rate_raw: int, spread_bps: int, scale: int
+) -> int:
+    """Maior localAmount cujo quote().net cabe na liquidez disponível.
+
+    quote() faz, em inteiros: gross = localAmount*scale // rate;
+    net = gross - gross*spreadBps//10000. Invertendo essa conta (sem os
+    arredondamentos por defeito do Solidity) dá sempre um valor igual ou
+    ligeiramente abaixo do que o contrato aceitaria, nunca acima — por
+    isso serve como um máximo seguro para mostrar ao utilizador.
+    """
+    denom = (10_000 - spread_bps) * scale
+    if denom <= 0 or available_liquidity_micro <= 0:
+        return 0
+    return (available_liquidity_micro * rate_raw * 10_000) // denom
+
+
 # ---------- Ligação à blockchain ----------
 
 
@@ -147,33 +229,35 @@ def _get_web3() -> Web3:
 
 
 def _get_vault(w3: Web3):
-    abi = _load_abi("EuroVault.json")
+    abi = _load_abi("CorridorVault.json")
     return w3.eth.contract(address=Web3.to_checksum_address(VAULT_ADDRESS), abi=abi)
 
 
-def _get_oracle(w3: Web3):
-    abi = _load_abi("EurAoaOracle.json")
-    return w3.eth.contract(address=Web3.to_checksum_address(ORACLE_ADDRESS), abi=abi)
+def _get_oracle(w3: Web3, address: str):
+    abi = _load_abi("RateOracle.json")
+    return w3.eth.contract(address=Web3.to_checksum_address(address), abi=abi)
 
 
-# Selector calculado em runtime (primeiros 4 bytes do keccak da assinatura),
+# Selectores calculados em runtime (primeiros 4 bytes do keccak da assinatura),
 # para não andar a copiar hashes mágicos sem explicação no código.
 _STALE_RATE_SELECTOR = Web3.keccak(text="StaleRate(uint256,uint256)")[:4]
+_CORRIDOR_DISABLED_SELECTOR = Web3.keccak(text="CorridorDisabled(bytes32)")[:4]
 
 
-def _decode_stale_rate(data: str | None) -> StaleRateError | None:
-    """Se 'data' for o revert do custom error StaleRate, devolve-o decodificado."""
-    if not data:
+def _decode_revert(data: object) -> Exception | None:
+    """Traduz os custom errors que a página sabe explicar; None para os restantes."""
+    if not isinstance(data, str):
         return None
-    hex_data = data[2:] if data.startswith("0x") else data
     try:
-        raw = bytes.fromhex(hex_data)
+        raw = bytes.fromhex(data.removeprefix("0x"))
     except ValueError:
         return None
-    if raw[:4] != _STALE_RATE_SELECTOR:
-        return None
-    last_update, max_age = abi_decode(["uint256", "uint256"], raw[4:])
-    return StaleRateError(last_update, max_age)
+    if raw[:4] == _STALE_RATE_SELECTOR:
+        last_update, max_age = abi_decode(["uint256", "uint256"], raw[4:])
+        return StaleRateError(last_update, max_age)
+    if raw[:4] == _CORRIDOR_DISABLED_SELECTOR:
+        return CorridorDisabledError()
+    return None
 
 
 def _call(fn):
@@ -181,37 +265,62 @@ def _call(fn):
     try:
         return fn.call()
     except ContractLogicError as exc:
-        stale = _decode_stale_rate(exc.data if isinstance(exc.data, str) else None)
-        if stale is not None:
-            raise stale from exc
-        raise
-    except requests.exceptions.RequestException as exc:
+        known = _decode_revert(exc.data)
+        if known is not None:
+            raise known from exc
+        raise UnexpectedContractError("O contrato reverteu sem um erro conhecido.") from exc
+    except BadFunctionCallOutput as exc:
+        raise UnexpectedContractError("Não há um CorridorVault neste endereço.") from exc
+    except (requests.exceptions.RequestException, Web3RPCError) as exc:
         raise RpcConnectionError("Não foi possível ligar ao nó RPC.") from exc
 
 
-def max_aoa_cents_for_liquidity(available_liquidity_micro: int, rate_raw: int, spread_bps: int) -> int:
-    """Maior aoaCents cujo quote().net cabe na liquidez disponível.
+@dataclass
+class CorridorRate:
+    """Taxa em vigor de um corredor ligado."""
 
-    quote() faz, em cêntimos/wei inteiros: gross = aoaCents*1e12 // rate;
-    net = gross - gross*spreadBps//10000. Invertendo essa conta (sem os
-    arredondamentos por defeito do Solidity) dá sempre um valor igual ou
-    ligeiramente abaixo do que o contrato aceitaria, nunca acima — por
-    isso serve como um máximo seguro para mostrar ao utilizador.
+    oracle_address: str
+    scale: int
+    rate_raw: int
+    updated_at: int
+
+    @property
+    def rate_str(self) -> str:
+        return format_rate(self.rate_raw)
+
+
+def _read_corridor_rate(w3: Web3, vault, currency: Currency) -> CorridorRate:
+    oracle_address, scale, enabled = _call(vault.functions.corridors(currency.key))
+    if not enabled:
+        raise CorridorDisabledError()
+    oracle = _get_oracle(w3, oracle_address)
+    return CorridorRate(
+        oracle_address=oracle_address,
+        scale=scale,
+        rate_raw=_call(oracle.functions.latestRate()),
+        updated_at=_call(oracle.functions.updatedAt()),
+    )
+
+
+def get_corridor_rate(currency: Currency) -> CorridorRate:
+    """Lê a taxa da moeda no oráculo do seu corredor.
+
+    Pode lançar StaleRateError, CorridorDisabledError, RpcConnectionError ou
+    UnexpectedContractError.
     """
-    denom = (10_000 - spread_bps) * 10**12
-    if denom <= 0 or available_liquidity_micro <= 0:
-        return 0
-    return (available_liquidity_micro * rate_raw * 10_000) // denom
+    w3 = _get_web3()
+    return _read_corridor_rate(w3, _get_vault(w3), currency)
 
 
 @dataclass
 class Quote:
+    currency: Currency
     gross_micro: int
     fee_micro: int
     net_micro: int
     available_liquidity_micro: int
-    rate_raw: int
     spread_bps: int
+    corridor: CorridorRate
 
     @property
     def gross_str(self) -> str:
@@ -230,32 +339,32 @@ class Quote:
         return self.net_micro <= self.available_liquidity_micro
 
     @property
-    def max_kz_str(self) -> str:
-        max_cents = max_aoa_cents_for_liquidity(
-            self.available_liquidity_micro, self.rate_raw, self.spread_bps
+    def max_local_str(self) -> str:
+        max_units = max_local_for_liquidity(
+            self.available_liquidity_micro,
+            self.corridor.rate_raw,
+            self.spread_bps,
+            self.corridor.scale,
         )
-        return format_kz(max_cents)
+        return format_local(max_units, self.currency)
 
 
-def get_quote(aoa_cents: int) -> Quote:
-    """Chama EuroVault.quote(aoaCents) e lê a liquidez disponível para a comparar.
+def get_quote(currency: Currency, local_amount: int) -> Quote:
+    """Chama CorridorVault.quote(currency, localAmount) e lê a liquidez para a comparar.
 
-    Pode lançar StaleRateError ou RpcConnectionError.
+    Pode lançar os mesmos erros que get_corridor_rate().
     """
     w3 = _get_web3()
     vault = _get_vault(w3)
-    oracle = _get_oracle(w3)
-    gross, fee, net = _call(vault.functions.quote(aoa_cents))
-    available = _call(vault.functions.availableLiquidity())
-    spread_bps = _call(vault.functions.spreadBps())
-    rate_raw = _call(oracle.functions.latestRate())
+    gross, fee, net = _call(vault.functions.quote(currency.key, local_amount))
     return Quote(
+        currency=currency,
         gross_micro=gross,
         fee_micro=fee,
         net_micro=net,
-        available_liquidity_micro=available,
-        rate_raw=rate_raw,
-        spread_bps=spread_bps,
+        available_liquidity_micro=_call(vault.functions.availableLiquidity()),
+        spread_bps=_call(vault.functions.spreadBps()),
+        corridor=_read_corridor_rate(w3, vault, currency),
     )
 
 
@@ -266,10 +375,6 @@ class VaultSnapshot:
     total_fees_collected_micro: int
     spread_bps: int
     max_spread_bps: int
-    oracle_updated_at: int
-    oracle_max_age: int
-    current_rate_raw: int | None  # None quando a taxa está desatualizada
-    rate_is_stale: bool
 
     @property
     def available_liquidity_str(self) -> str:
@@ -291,40 +396,14 @@ class VaultSnapshot:
     def max_spread_pct_str(self) -> str:
         return _format_pt(Decimal(self.max_spread_bps) / 100, thousands=False)
 
-    @property
-    def current_rate_str(self) -> str | None:
-        return format_rate(self.current_rate_raw) if self.current_rate_raw is not None else None
-
 
 def get_vault_snapshot() -> VaultSnapshot:
-    """Lê o estado atual do cofre e do oráculo para o painel 'ao vivo'."""
-    w3 = _get_web3()
-    vault = _get_vault(w3)
-    oracle = _get_oracle(w3)
-
-    available = _call(vault.functions.availableLiquidity())
-    liabilities = _call(vault.functions.totalLiabilities())
-    fees = _call(vault.functions.totalFeesCollected())
-    spread = _call(vault.functions.spreadBps())
-    max_spread = _call(vault.functions.MAX_SPREAD_BPS())
-    updated_at = _call(oracle.functions.updatedAt())
-    max_age = _call(oracle.functions.maxAge())
-
-    rate_raw: int | None = None
-    is_stale = False
-    try:
-        rate_raw = _call(oracle.functions.latestRate())
-    except StaleRateError:
-        is_stale = True
-
+    """Lê o estado atual do cofre, comum a todas as moedas, para o painel 'ao vivo'."""
+    vault = _get_vault(_get_web3())
     return VaultSnapshot(
-        available_liquidity_micro=available,
-        total_liabilities_micro=liabilities,
-        total_fees_collected_micro=fees,
-        spread_bps=spread,
-        max_spread_bps=max_spread,
-        oracle_updated_at=updated_at,
-        oracle_max_age=max_age,
-        current_rate_raw=rate_raw,
-        rate_is_stale=is_stale,
+        available_liquidity_micro=_call(vault.functions.availableLiquidity()),
+        total_liabilities_micro=_call(vault.functions.totalLiabilities()),
+        total_fees_collected_micro=_call(vault.functions.totalFeesCollected()),
+        spread_bps=_call(vault.functions.spreadBps()),
+        max_spread_bps=_call(vault.functions.MAX_SPREAD_BPS()),
     )
