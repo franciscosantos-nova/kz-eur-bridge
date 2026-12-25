@@ -50,6 +50,7 @@ class Currency:
     symbol: str
     decimals: int
     fixed_rate: bool
+    default_amount: str
 
     @property
     def label(self) -> str:
@@ -69,10 +70,10 @@ class Currency:
 CURRENCIES: dict[str, Currency] = {
     c.code: c
     for c in (
-        Currency("AOA", "Kwanza", "kz", 2, False),
-        Currency("UAH", "Hryvnia", "₴", 2, False),
-        Currency("CVE", "Escudo cabo-verdiano", "CVE", 2, True),
-        Currency("XOF", "Franco CFA", "CFA", 0, True),
+        Currency("AOA", "Kwanza", "kz", 2, False, "15.000"),
+        Currency("UAH", "Hryvnia", "₴", 2, False, "500"),
+        Currency("CVE", "Escudo cabo-verdiano", "CVE", 2, True, "1.000"),
+        Currency("XOF", "Franco CFA", "CFA", 0, True, "10.000"),
     )
 }
 

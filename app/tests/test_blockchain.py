@@ -66,6 +66,11 @@ def test_default_markup_is_zero_only_for_fixed_rates():
     }
 
 
+def test_default_amounts_are_valid():
+    units = {code: parse_amount(c.default_amount, c) for code, c in CURRENCIES.items()}
+    assert units == {"AOA": 1_500_000, "UAH": 50_000, "CVE": 100_000, "XOF": 10_000}
+
+
 # ---------- Formatação ----------
 
 

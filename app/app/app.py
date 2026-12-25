@@ -5,6 +5,7 @@ só lê a blockchain, nunca envia transações.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from decimal import Decimal, InvalidOperation
 
@@ -22,6 +23,7 @@ from app.blockchain import (
     StaleRateError,
     UnexpectedContractError,
     VAULT_ADDRESS,
+    format_eur,
     get_corridor_rate,
     get_quote,
     get_vault_snapshot,
@@ -40,6 +42,12 @@ CONTRACT_ERROR_MESSAGE = (
 )
 
 
+def _custo_str(cost_micro: int, pct: Decimal) -> str:
+    """'0,10 € (1,00%)'."""
+    pct_str = f"{pct:.2f}".replace(".", ",")
+    return f"{format_eur(cost_micro)} ({pct_str}%)"
+
+
 class State(rx.State):
     """Estado da página: o formulário de cotação e o painel do cofre."""
 
@@ -47,16 +55,20 @@ class State(rx.State):
     currency_code: str = DEFAULT_CURRENCY.code
     currency_symbol: str = DEFAULT_CURRENCY.symbol
     is_fixed_rate: bool = DEFAULT_CURRENCY.fixed_rate
-    amount_input: str = "50000"
+    amount_input: str = DEFAULT_CURRENCY.default_amount
+    amount_placeholder: str = DEFAULT_CURRENCY.default_amount
     traditional_fee_eur: str = DEFAULT_TRADITIONAL_FEE_EUR
     traditional_markup_pct: str = DEFAULT_CURRENCY.default_markup_pct
 
     quote_error: str = ""
     liquidity_warning: str = ""
     has_quote: bool = False
+    is_calculating: bool = False
     quote_gross_str: str = ""
     quote_fee_str: str = ""
     quote_net_str: str = ""
+    _gross_micro: int = 0
+    _fee_micro: int = 0
 
     # ---- Taxa da moeda escolhida ----
     rate_str: str = ""
@@ -64,9 +76,9 @@ class State(rx.State):
     oracle_url: str = ""
     corridor_warning: str = ""
 
-    bridge_cost_pct_str: str = ""
+    bridge_cost_str: str = ""
     bridge_bar_width_str: str = "0%"
-    traditional_cost_pct_str: str = ""
+    traditional_cost_str: str = ""
     traditional_bar_width_str: str = "0%"
     traditional_fee_too_high: bool = False
 
@@ -125,6 +137,8 @@ class State(rx.State):
         currency = self._currency()
         self.currency_symbol = currency.symbol
         self.is_fixed_rate = currency.fixed_rate
+        self.amount_input = currency.default_amount
+        self.amount_placeholder = currency.default_amount
         self.traditional_fee_eur = DEFAULT_TRADITIONAL_FEE_EUR
         self.traditional_markup_pct = currency.default_markup_pct
         self._limpar_cotacao()
@@ -156,11 +170,22 @@ class State(rx.State):
             self.corridor_warning = CONTRACT_ERROR_MESSAGE
 
     @rx.event
-    def calcular(self) -> None:
+    async def calcular(self):
         self._limpar_cotacao()
+        self.is_calculating = True
+        yield
+        try:
+            await self._cotar()
+        finally:
+            self.is_calculating = False
+
+    async def _cotar(self) -> None:
         currency = self._currency()
         try:
-            quote = get_quote(currency, parse_amount(self.amount_input, currency))
+            local_amount = parse_amount(self.amount_input, currency)
+            # Noutra thread: as leituras demoram segundos e bloqueariam o envio do
+            # estado "a carregar" para o browser.
+            quote = await asyncio.to_thread(get_quote, currency, local_amount)
         except InvalidAmountError as exc:
             self.quote_error = str(exc)
             return
@@ -184,9 +209,17 @@ class State(rx.State):
                 "O cofre não tem liquidez suficiente para este montante neste momento "
                 f"(máximo: {quote.max_local_str})."
             )
-        self._calcular_comparacao(quote.gross_micro, quote.fee_micro)
+        self._gross_micro = quote.gross_micro
+        self._fee_micro = quote.fee_micro
+        self._calcular_comparacao()
 
-    def _calcular_comparacao(self, gross_micro: int, fee_micro: int) -> None:
+    @rx.event
+    def recalcular_comparacao(self) -> None:
+        """Aplica os pressupostos à cotação já mostrada, sem voltar a ler a blockchain."""
+        if self.has_quote:
+            self._calcular_comparacao()
+
+    def _calcular_comparacao(self) -> None:
         """Estimativa ilustrativa vs. um envio tradicional (comissão fixa + margem cambial).
 
         Ambos os custos são expressos em percentagem do valor à taxa de referência
@@ -203,8 +236,8 @@ class State(rx.State):
         except (InvalidOperation, ValueError):
             markup_pct = Decimal(self._currency().default_markup_pct)
 
-        gross_eur = Decimal(gross_micro) / Decimal(1_000_000)
-        bridge_fee_eur = Decimal(fee_micro) / Decimal(1_000_000)
+        gross_eur = Decimal(self._gross_micro) / Decimal(1_000_000)
+        bridge_fee_eur = Decimal(self._fee_micro) / Decimal(1_000_000)
         traditional_cost_eur = fee_eur + gross_eur * (markup_pct / 100)
 
         self.traditional_fee_too_high = fee_eur > gross_eur
@@ -224,9 +257,11 @@ class State(rx.State):
             bridge_bar_width = Decimal(0)
             traditional_bar_width = Decimal(0)
 
-        self.bridge_cost_pct_str = f"{bridge_pct:.2f}".replace(".", ",") + "%"
+        self.bridge_cost_str = _custo_str(self._fee_micro, bridge_pct)
         self.bridge_bar_width_str = f"{bridge_bar_width:.2f}%"
-        self.traditional_cost_pct_str = f"{traditional_pct:.2f}".replace(".", ",") + "%"
+        self.traditional_cost_str = _custo_str(
+            int(traditional_cost_eur * 1_000_000), traditional_pct
+        )
         self.traditional_bar_width_str = f"{traditional_bar_width:.2f}%"
 
     @rx.event
@@ -256,6 +291,10 @@ class State(rx.State):
 FONT_STYLESHEET = "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap"
 FONT_FAMILY = "Inter, system-ui, sans-serif"
 
+
+# O tom 11 é o mais claro que garante contraste de 4,5:1 nos dois modos.
+MUTED_COLOR = rx.color("gray", 11)
+
 CARD_PROPS = {
     "size": "3",
     "width": "100%",
@@ -264,7 +303,7 @@ CARD_PROPS = {
 
 
 def _muted(*children, **props) -> rx.Component:
-    props.setdefault("color", rx.color("gray", 10))
+    props.setdefault("color", MUTED_COLOR)
     return rx.text(*children, **props)
 
 
@@ -319,7 +358,7 @@ def _hero() -> rx.Component:
             "(EURC), à taxa de referência mais uma margem transparente — em vez de perderes "
             "dinheiro em comissões bancárias e câmbios pouco claros.",
             size="4",
-            color=rx.color("gray", 10),
+            color=MUTED_COLOR,
             text_align="center",
             max_width="34em",
         ),
@@ -397,14 +436,14 @@ def _quote_card() -> rx.Component:
                     rx.input(
                         value=State.amount_input,
                         on_change=State.set_amount_input,
-                        placeholder="50000",
+                        placeholder=State.amount_placeholder,
                         size="3",
                         variant="soft",
                         radius="large",
                         width="100%",
                         flex="1",
                     ),
-                    rx.text(State.currency_symbol, size="5", weight="bold", color=rx.color("gray", 10)),
+                    rx.text(State.currency_symbol, size="5", weight="bold", color=MUTED_COLOR),
                     width="100%",
                     align="center",
                     spacing="2",
@@ -419,18 +458,34 @@ def _quote_card() -> rx.Component:
                 "Recebes",
                 rx.cond(
                     State.has_quote,
-                    rx.heading(
-                        State.quote_net_str,
-                        size="9",
-                        color=rx.cond(
-                            State.liquidity_warning != "",
-                            rx.color("gray", 8),
-                            rx.color("jade", 11),
+                    rx.flex(
+                        rx.heading(
+                            State.quote_net_str,
+                            size="9",
+                            color=rx.cond(
+                                State.liquidity_warning != "",
+                                MUTED_COLOR,
+                                rx.color("jade", 11),
+                            ),
+                            weight=rx.cond(State.liquidity_warning != "", "regular", "bold"),
+                            white_space="nowrap",
                         ),
-                        white_space="nowrap",
+                        rx.cond(
+                            State.liquidity_warning != "",
+                            rx.badge(
+                                "sem liquidez",
+                                color_scheme="amber",
+                                variant="soft",
+                                high_contrast=True,
+                                size="2",
+                            ),
+                        ),
+                        align="center",
+                        wrap="wrap",
+                        spacing="3",
                     ),
                     rx.vstack(
-                        rx.heading("0,00 €", size="9", color=rx.color("gray", 7)),
+                        rx.heading("0,00 €", size="9", weight="regular", color=MUTED_COLOR),
                         _muted("Escreve um montante e carrega em Calcular.", size="2"),
                         spacing="1",
                         align="start",
@@ -439,11 +494,16 @@ def _quote_card() -> rx.Component:
             ),
             rx.button(
                 "Calcular",
-                on_click=State.calcular,
+                on_click=State.calcular.throttle(500),
+                loading=State.is_calculating,
+                disabled=State.is_calculating,
                 size="3",
                 width="100%",
-                color_scheme="jade",
                 radius="large",
+                background=rx.color_mode_cond(light=rx.color("jade", 11), dark=rx.color("jade", 9)),
+                color=rx.color_mode_cond(light="white", dark=rx.color("jade", 1)),
+                _hover={"filter": "brightness(0.95)"},
+                _disabled={"opacity": "0.7", "cursor": "not-allowed"},
             ),
             rx.cond(
                 State.quote_error != "",
@@ -492,12 +552,12 @@ def _quote_card() -> rx.Component:
 # ---------------------------------------------------------------------------
 
 
-def _cost_bar(label: str, pct_str: rx.Var, width_str: rx.Var, color: str) -> rx.Component:
+def _cost_bar(label: str, cost_str: rx.Var, width_str: rx.Var, color: str) -> rx.Component:
     return rx.vstack(
         rx.hstack(
             rx.text(label, size="2", weight="medium"),
             rx.spacer(),
-            rx.text(pct_str, size="2", weight="bold"),
+            rx.text(cost_str, size="2", weight="bold"),
             width="100%",
         ),
         rx.box(
@@ -548,7 +608,7 @@ def _assumptions_accordion() -> rx.Component:
                     width="100%",
                     align="center",
                 ),
-                rx.button("Recalcular", on_click=State.calcular, variant="outline", size="2"),
+                rx.button("Recalcular", on_click=State.recalcular_comparacao, variant="outline", size="2"),
                 spacing="3",
                 padding_top="0.75em",
                 width="100%",
@@ -568,18 +628,18 @@ def _comparison_card() -> rx.Component:
             rx.vstack(
                 rx.heading("Comparação de custos", size="5"),
                 _muted(
-                    "Estimativa ilustrativa, em percentagem do valor enviado à taxa de referência.",
+                    "Estimativa ilustrativa, em euros e em percentagem do valor enviado à taxa de referência.",
                     size="2",
                 ),
                 _cost_bar(
                     "kz-eur-bridge",
-                    State.bridge_cost_pct_str,
+                    State.bridge_cost_str,
                     State.bridge_bar_width_str,
                     rx.color("jade", 9),
                 ),
                 _cost_bar(
                     "Envio tradicional",
-                    State.traditional_cost_pct_str,
+                    State.traditional_cost_str,
                     State.traditional_bar_width_str,
                     rx.color("gray", 8),
                 ),
@@ -655,7 +715,7 @@ def _how_it_works() -> rx.Component:
                 _step_card(
                     "smartphone",
                     "1. Pagas na tua moeda",
-                    "Através de um canal de pagamento local do teu país.",
+                    "Neste protótipo, a entrada do dinheiro é simulada.",
                 ),
                 _step_card(
                     "coins",
@@ -665,7 +725,8 @@ def _how_it_works() -> rx.Component:
                 _step_card(
                     "send",
                     "3. Usas ou envias",
-                    "Pagas com cartão na Europa, ou envias para a família, sem custos extra.",
+                    "O saldo pode ser enviado em EURC para outra carteira ou transferido para "
+                    "outro utilizador.",
                 ),
                 columns=rx.breakpoints(initial="1", sm="3"),
                 spacing="2",
@@ -761,7 +822,7 @@ def _link_contrato(nome: str, endereco: str) -> rx.Component:
         href=f"{BASESCAN_ADDRESS_URL}{endereco}#code",
         is_external=True,
         size="2",
-        color=rx.color("gray", 10),
+        color=MUTED_COLOR,
     )
 
 
@@ -776,7 +837,7 @@ def _footer() -> rx.Component:
                 href=GITHUB_URL,
                 is_external=True,
                 size="2",
-                color=rx.color("gray", 10),
+                color=MUTED_COLOR,
             ),
             spacing="4",
             wrap="wrap",
